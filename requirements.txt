@@ -1,0 +1,11 @@
+gigaam
+torch>=2.4.0
+torchaudio>=2.4.0
+warprnnt-numba
+editdistance
+soundfile
+kaldi-native-fbank
+datasets
+pyyaml
+onnx
+onnxruntime

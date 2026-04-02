@@ -1,0 +1,38 @@
+# GigaAM v3 RNNT Streaming Fine-tuning Config
+# Adjusted for 125h effective data (SOVA 82h + interviews 43h)
+
+model:
+  name: v3_rnnt
+  chunk_size: 8          # encoder frames = 320ms (8 × 40ms)
+  left_context: 16       # frames of left context = 640ms
+  d_model: 768
+  n_layers: 16
+  n_heads: 16
+  conv_kernel_size: 5
+
+training:
+  num_steps: 50000       # ~89 epochs for 125h data
+  batch_size: 32         # per GPU
+  grad_accum_steps: 8    # effective batch = 256
+  lr: 0.0001             # 1e-4 (per research recommendation)
+  weight_decay: 0.001
+  warmup_pct: 0.05       # 2500 warmup steps
+  grad_clip: 1.0
+  fastemit_lambda: 0.005
+  fp16: false
+
+data:
+  manifest_train: /workspace/data/train_manifest.jsonl
+  manifest_val: /workspace/data/val_manifest.jsonl
+  min_duration: 0.5
+  max_duration: 20.0
+  speed_perturb: [0.9, 1.0, 1.1]
+
+checkpointing:
+  dir: /workspace/finetune/checkpoints
+  save_every: 2500
+  avg_best_n: 5
+
+evaluation:
+  eval_every: 2500
+  test_manifest: /workspace/data/val_manifest.jsonl
