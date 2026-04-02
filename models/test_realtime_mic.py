@@ -1,229 +1,388 @@
 """
-Real-time streaming ASR from microphone using fine-tuned GigaAM v3 RNNT.
+Real-time streaming ASR (mic) and debug utilities for GigaAM v3 RNNT streaming checkpoints.
 
-Captures mic audio, buffers 320ms chunks, runs causal encoder + RNNT decoder,
-prints transcription in real-time.
+Training uses chunk-wise *absolute* frame indices for attention. Re-encoding a sliding
+window resets those indices and breaks streaming — use a **cumulative** audio buffer and
+decode only **new** encoder frames each step (same as validating cumulative simulation).
 
 Usage:
-    python test_realtime_mic.py --checkpoint checkpoints/step_020000.pt
-    python test_realtime_mic.py --checkpoint checkpoints/step_020000.pt --device mps
+    uv run python models/test_realtime_mic.py --checkpoint checkpoints/step_020000.pt --device cpu
+    uv run python models/test_realtime_mic.py --checkpoint ckpt.pt --debug-wav sample.wav --device cpu
 """
+
+from __future__ import annotations
 
 import argparse
 import sys
 import time
 import threading
 import queue
+from pathlib import Path
 
 import numpy as np
 import torch
-import torch.nn as nn
-import torch.nn.functional as F
 
-# Reuse model modification code from train.py
-from train import make_encoder_causal, streaming_encoder_forward
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
 
-# Audio params
+# Reuse streaming helpers from training
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from train import (  # noqa: E402
+    greedy_rnnt_decode_frames,
+    make_encoder_causal,
+    streaming_encoder_forward,
+    tokens_to_str,
+)
+from text_norm import GIGAAM_VOCAB  # noqa: E402
+
 SAMPLE_RATE = 16000
-CHUNK_DURATION = 0.32  # 320ms = 8 encoder frames
-CHUNK_SAMPLES = int(SAMPLE_RATE * CHUNK_DURATION)  # 5120 samples
+# Must match training config: chunk_size encoder frames × 40 ms/frame → audio length
+DEFAULT_CHUNK_MS = 320
+CHUNK_SAMPLES = int(SAMPLE_RATE * DEFAULT_CHUNK_MS / 1000)
 
-# GigaAM vocab
-VOCAB = list(" абвгдежзийклмнопрстуфхцчшщъыьэюя")
-BLANK_ID = len(VOCAB)  # 33
-IDX2CHAR = {i: c for i, c in enumerate(VOCAB)}
-
-
-def greedy_decode_rnnt_streaming(model, encoded, enc_len, decoder_state, last_token, device):
-    """
-    Greedy RNNT decode for a single chunk's encoder output.
-    Carries decoder LSTM state across chunks for continuity.
-
-    Returns: (tokens, new_decoder_state, new_last_token)
-    """
-    tokens = []
-    T = enc_len.item()
-
-    for t in range(T):
-        enc_frame = encoded[:, :, t:t+1]  # (1, 768, 1)
-
-        # Run decoder step
-        decoder_input = torch.tensor([[last_token]], dtype=torch.int32, device=device)
-        dec_out, decoder_state = model.head.decoder.predict(
-            decoder_input, state=decoder_state, batch_size=1,
-        )  # dec_out: (1, 1, 320)
-
-        # Joint
-        enc_t = enc_frame.transpose(1, 2)  # (1, 1, 768)
-        logits = model.head.joint.joint(enc_t, dec_out)  # (1, 1, 1, 34)
-
-        # Greedy: take argmax
-        pred = logits.squeeze().argmax().item()
-
-        # Inner loop: emit tokens until blank
-        max_symbols = 10  # safety limit per frame
-        for _ in range(max_symbols):
-            if pred == BLANK_ID:
-                break
-            tokens.append(pred)
-            last_token = pred
-
-            # Feed emitted token back to decoder
-            decoder_input = torch.tensor([[last_token]], dtype=torch.int32, device=device)
-            dec_out, decoder_state = model.head.decoder.predict(
-                decoder_input, state=decoder_state, batch_size=1,
-            )
-            logits = model.head.joint.joint(enc_t, dec_out)
-            pred = logits.squeeze().argmax().item()
-
-    return tokens, decoder_state, last_token
+VOCAB = list(GIGAAM_VOCAB)
+BLANK_ID = len(VOCAB)
 
 
-def load_model(checkpoint_path, device):
-    """Load fine-tuned model with causal encoder."""
+def load_model(checkpoint_path: str, device: torch.device):
     import gigaam
 
-    print("Loading GigaAM v3 RNNT...")
-    model = gigaam.load_model("v3_rnnt")
+    ckpt = torch.load(checkpoint_path, map_location="cpu")
+    cfg = ckpt.get("config", {})
+    model_name = cfg.get("model", {}).get("name", "v3_rnnt")
+
+    print(f"Loading GigaAM RNNT ({model_name})...")
+    model = gigaam.load_model(model_name)
     model = make_encoder_causal(model)
 
-    print(f"Loading checkpoint: {checkpoint_path}")
-    ckpt = torch.load(checkpoint_path, map_location="cpu")
-    model.load_state_dict(ckpt["model_state_dict"])
+    print(f"Loading weights: {checkpoint_path}")
+    model.load_state_dict(ckpt["model_state_dict"], strict=True)
 
     model = model.float().to(device)
     model.eval()
 
-    chunk_size = ckpt.get("config", {}).get("model", {}).get("chunk_size", 8)
-    left_context = ckpt.get("config", {}).get("model", {}).get("left_context", 16)
+    mcfg = cfg.get("model", {})
+    chunk_size = mcfg.get("chunk_size", 8)
+    left_context = mcfg.get("left_context", 16)
 
-    print(f"Model loaded. Chunk: {chunk_size} frames ({chunk_size * 40}ms), "
-          f"left_context: {left_context} frames")
+    print(
+        f"Model loaded. chunk_size={chunk_size} frames ({chunk_size * 40} ms), "
+        f"left_context={left_context} frames"
+    )
+    return model, chunk_size, left_context, ckpt
 
-    return model, chunk_size, left_context
+
+def _wav_to_mono_float(waveform: torch.Tensor, sr: int) -> np.ndarray:
+    if waveform.dim() > 1 and waveform.size(0) > 1:
+        waveform = waveform.mean(dim=0, keepdim=True)
+    w = waveform.squeeze(0).numpy().astype(np.float32)
+    if sr != SAMPLE_RATE:
+        import torchaudio
+
+        w = torchaudio.functional.resample(
+            torch.from_numpy(w).unsqueeze(0), sr, SAMPLE_RATE
+        ).squeeze(0).numpy()
+    return w
 
 
-def mic_capture_thread(audio_queue, stop_event):
-    """Capture microphone audio in a background thread."""
-    import sounddevice as sd
+def transcribe_streaming_full_utterance(
+    model,
+    audio_np: np.ndarray,
+    device: torch.device,
+    chunk_size: int,
+    left_context: int,
+) -> tuple[str, dict]:
+    """One forward over full audio: streaming encoder + reference RNNT greedy decode."""
+    from gigaam.decoding import RNNTGreedyDecoding
 
-    def callback(indata, frames, time_info, status):
+    audio_t = torch.from_numpy(audio_np).float().unsqueeze(0).to(device)
+    lens = torch.tensor([audio_np.shape[0]], device=device, dtype=torch.long)
+    features, feat_lens = model.preprocessor(audio_t, lens)
+    encoded, enc_lens = streaming_encoder_forward(
+        model.encoder, features, feat_lens,
+        chunk_size=chunk_size, left_context=left_context,
+    )
+    enc_lens_i = int(enc_lens.item())
+    dec = RNNTGreedyDecoding(vocabulary=VOCAB, max_symbols_per_step=10)
+    text = dec.decode(model.head, encoded.float(), enc_lens)[0]
+    info = {
+        "audio_samples": int(audio_np.shape[0]),
+        "feat_len": int(feat_lens.item()),
+        "enc_len": enc_lens_i,
+        "encoded_shape": tuple(encoded.shape),
+    }
+    assert encoded.size(2) >= enc_lens_i
+    return text, info
+
+
+def transcribe_cumulative_chunks(
+    model,
+    audio_np: np.ndarray,
+    device: torch.device,
+    chunk_size: int,
+    left_context: int,
+    chunk_samples: int,
+    max_buffer_seconds: float | None,
+) -> tuple[str, dict]:
+    """
+    Mic-like: append audio, full encode each time, decode only new tail encoder frames.
+    Decoder/LSTM state matches a single long utterance.
+    """
+    max_samples = (
+        int(max_buffer_seconds * SAMPLE_RATE) if max_buffer_seconds else None
+    )
+    prev_enc = 0
+    dec_state = None
+    last_label = None
+    all_ids: list[int] = []
+    steps = 0
+    for start in range(0, len(audio_np), chunk_samples):
+        chunk = audio_np[start : start + chunk_samples]
+        buf = audio_np[: start + len(chunk)]
+        if max_samples is not None and buf.shape[0] > max_samples:
+            buf = buf[-max_samples:]
+            prev_enc = 0
+            dec_state = None
+            last_label = None
+            all_ids = []
+
+        audio_t = torch.from_numpy(buf).float().unsqueeze(0).to(device)
+        lens = torch.tensor([buf.shape[0]], device=device, dtype=torch.long)
+        features, feat_lens = model.preprocessor(audio_t, lens)
+        encoded, enc_lens = streaming_encoder_forward(
+            model.encoder, features, feat_lens,
+            chunk_size=chunk_size, left_context=left_context,
+        )
+        total_enc = int(enc_lens.item())
+        encoded = encoded.float()
+        assert total_enc >= prev_enc
+        if total_enc > prev_enc:
+            tail = encoded[:, :, prev_enc:total_enc]
+            tail_len = torch.tensor([total_enc - prev_enc], device=device)
+            new_toks, dec_state, last_label = greedy_rnnt_decode_frames(
+                model.head,
+                tail,
+                tail_len,
+                device,
+                BLANK_ID,
+                max_symbols=10,
+                dec_state=dec_state,
+                last_label=last_label,
+            )
+            all_ids.extend(new_toks)
+        prev_enc = total_enc
+        steps += 1
+
+    return tokens_to_str(all_ids, VOCAB), {
+        "chunk_steps": steps,
+        "final_enc_len": prev_enc,
+    }
+
+
+def run_debug_wav(
+    checkpoint: str,
+    wav_path: str,
+    device: torch.device,
+    chunk_samples: int,
+    compare_baseline: bool,
+    max_buffer_seconds: float | None,
+):
+    import torchaudio
+    import gigaam
+
+    model, chunk_size, left_context, ckpt = load_model(checkpoint, device)
+    wav, sr = torchaudio.load(wav_path)
+    audio_np = _wav_to_mono_float(wav, sr)
+
+    full_text, info_full = transcribe_streaming_full_utterance(
+        model, audio_np, device, chunk_size, left_context,
+    )
+    chunk_text, info_chunk = transcribe_cumulative_chunks(
+        model, audio_np, device, chunk_size, left_context,
+        chunk_samples=chunk_samples,
+        max_buffer_seconds=max_buffer_seconds,
+    )
+
+    print("\n=== Debug (streaming checkpoint) ===")
+    print(f"audio_samples={info_full['audio_samples']} feat_len={info_full['feat_len']} "
+          f"enc_len={info_full['enc_len']} encoded_shape={info_full['encoded_shape']}")
+    print(f"full_utterance_greedy: {full_text!r}")
+    print(f"cumulative_chunks ({info_chunk['chunk_steps']} steps): {chunk_text!r}")
+
+    if full_text != chunk_text:
+        print(
+            "\nWARNING: full vs cumulative transcripts differ — "
+            "investigate buffer reset or length handling.",
+            file=sys.stderr,
+        )
+    else:
+        print("OK: full-utterance and cumulative chunk decoding match.")
+
+    if compare_baseline:
+        mname = ckpt.get("config", {}).get("model", {}).get("name", "v3_rnnt")
+        print("\n=== Offline baseline (pretrained bidirectional encoder, no finetune) ===")
+        base = gigaam.load_model(mname, fp16_encoder=False, device=str(device))
+        base.eval()
+        with torch.no_grad():
+            ref = base.transcribe(wav_path)
+        print(f"pretrained.transcribe ({mname}): {ref!r}")
+
+
+def mic_loop(
+    checkpoint: str,
+    device: torch.device,
+    chunk_samples: int,
+    max_buffer_seconds: float | None,
+):
+    try:
+        import sounddevice as sd
+    except ImportError as e:
+        raise SystemExit(
+            "Mic mode requires sounddevice: pip install sounddevice\n" + str(e)
+        ) from e
+
+    model, chunk_size, left_context, _ = load_model(checkpoint, device)
+
+    audio_queue: queue.Queue = queue.Queue()
+    stop_event = threading.Event()
+
+    def capture_cb(indata, frames, tinfo, status):
         if status:
             print(f"  [mic] {status}", file=sys.stderr)
         audio_queue.put(indata[:, 0].copy())
 
-    with sd.InputStream(
-        samplerate=SAMPLE_RATE,
-        channels=1,
-        dtype="float32",
-        blocksize=CHUNK_SAMPLES,
-        callback=callback,
-    ):
-        print(f"Microphone active ({SAMPLE_RATE}Hz, {CHUNK_DURATION*1000:.0f}ms chunks)")
-        stop_event.wait()
-
-
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--checkpoint", required=True, help="Path to .pt checkpoint")
-    parser.add_argument("--device", default="cpu", choices=["cpu", "mps", "cuda"])
-    args = parser.parse_args()
-
-    device = torch.device(args.device)
-    model, chunk_size, left_context = load_model(args.checkpoint, device)
-
-    # Streaming state
-    decoder_state = None
-    last_token = BLANK_ID
-    audio_buffer = np.zeros(0, dtype=np.float32)
-
-    # Audio accumulator for encoder context (left_context needs previous chunks)
-    # We keep a rolling buffer of raw audio for the encoder to process with context
-    context_samples = int(left_context * 4 * 10 / 1000 * SAMPLE_RATE)  # left_context frames in samples
-    audio_history = np.zeros(context_samples, dtype=np.float32)
-
-    audio_queue = queue.Queue()
-    stop_event = threading.Event()
-
-    # Start mic capture
-    mic_thread = threading.Thread(
-        target=mic_capture_thread, args=(audio_queue, stop_event), daemon=True,
+    prev_enc = 0
+    dec_state = None
+    last_label = None
+    cumulative = np.zeros(0, dtype=np.float32)
+    max_samples = (
+        int(max_buffer_seconds * SAMPLE_RATE) if max_buffer_seconds else None
     )
-    mic_thread.start()
 
+    def worker():
+        with sd.InputStream(
+            samplerate=SAMPLE_RATE,
+            channels=1,
+            dtype="float32",
+            blocksize=chunk_samples,
+            callback=capture_cb,
+        ):
+            print(
+                f"Microphone active ({SAMPLE_RATE} Hz, {chunk_samples / SAMPLE_RATE * 1000:.0f} ms blocks)"
+            )
+            stop_event.wait()
+
+    th = threading.Thread(target=worker, daemon=True)
+    th.start()
     print("\n--- Streaming ASR (Ctrl+C to stop) ---\n")
 
-    transcript = []
-    chunk_times = []
+    transcript: list[str] = []
+    chunk_times: list[float] = []
 
     try:
         while True:
-            # Get audio chunk from mic
             try:
-                chunk = audio_queue.get(timeout=1.0)
+                block = audio_queue.get(timeout=1.0)
             except queue.Empty:
                 continue
-
             t0 = time.perf_counter()
+            cumulative = np.concatenate([cumulative, block])
+            if max_samples is not None and cumulative.shape[0] > max_samples:
+                cumulative = cumulative[-max_samples:]
+                prev_enc = 0
+                dec_state = None
+                last_label = None
+                transcript.clear()
 
-            # Append context + current chunk for encoder
-            # The encoder needs enough audio for subsampling + left context
-            audio_with_context = np.concatenate([audio_history, chunk])
-
-            # Update history (keep last context_samples)
-            audio_history = audio_with_context[-context_samples:]
-
-            # Run inference
             with torch.no_grad():
-                audio_tensor = torch.from_numpy(audio_with_context).float().unsqueeze(0).to(device)
-                audio_lens = torch.tensor([len(audio_with_context)], device=device)
-
-                # Feature extraction
-                features, feat_lens = model.preprocessor(audio_tensor, audio_lens)
-
-                # Streaming encoder
+                audio_t = torch.from_numpy(cumulative).float().unsqueeze(0).to(device)
+                lens = torch.tensor([cumulative.shape[0]], device=device)
+                features, feat_lens = model.preprocessor(audio_t, lens)
                 encoded, enc_lens = streaming_encoder_forward(
                     model.encoder, features, feat_lens,
                     chunk_size=chunk_size, left_context=left_context,
                 )
-
-                # Only decode the NEW frames (skip context frames)
-                # Context produced `context_enc_frames` encoder frames
-                context_enc_frames = context_samples // (SAMPLE_RATE // 1000 * 40 // 4)
-                # Simpler: total enc frames - expected new frames
-                total_enc = enc_lens.item()
-                new_chunk_enc = chunk_size  # 8 frames for 320ms
-                start_frame = max(0, total_enc - new_chunk_enc)
-
-                if start_frame < total_enc:
-                    new_encoded = encoded[:, :, start_frame:total_enc]
-                    new_enc_len = torch.tensor([total_enc - start_frame], device=device)
-
-                    # RNNT greedy decode
-                    tokens, decoder_state, last_token = greedy_decode_rnnt_streaming(
-                        model, new_encoded, new_enc_len,
-                        decoder_state, last_token, device,
+                total_enc = int(enc_lens.item())
+                encoded = encoded.float()
+                if total_enc > prev_enc:
+                    tail = encoded[:, :, prev_enc:total_enc]
+                    tail_len = torch.tensor([total_enc - prev_enc], device=device)
+                    new_toks, dec_state, last_label = greedy_rnnt_decode_frames(
+                        model.head,
+                        tail,
+                        tail_len,
+                        device,
+                        BLANK_ID,
+                        dec_state=dec_state,
+                        last_label=last_label,
                     )
+                    if new_toks:
+                        piece = tokens_to_str(new_toks, VOCAB)
+                        transcript.append(piece)
+                        print(piece, end="", flush=True)
+                prev_enc = total_enc
 
-                    if tokens:
-                        text = "".join(IDX2CHAR.get(t, "?") for t in tokens)
-                        transcript.append(text)
-                        print(text, end="", flush=True)
-
-            elapsed = time.perf_counter() - t0
-            chunk_times.append(elapsed)
-
+            chunk_times.append(time.perf_counter() - t0)
     except KeyboardInterrupt:
         stop_event.set()
         print("\n\n--- Session ended ---")
         print(f"Full transcript: {''.join(transcript)}")
         if chunk_times:
             avg = sum(chunk_times) / len(chunk_times)
-            p50 = sorted(chunk_times)[len(chunk_times) // 2]
-            p99 = sorted(chunk_times)[int(len(chunk_times) * 0.99)]
-            rtf = avg / CHUNK_DURATION
-            print(f"Latency: avg={avg*1000:.1f}ms, p50={p50*1000:.1f}ms, p99={p99*1000:.1f}ms")
-            print(f"RTF: {rtf:.3f} ({1/rtf:.1f}x realtime)")
+            rtf = avg / (chunk_samples / SAMPLE_RATE)
+            print(f"Avg chunk CPU time: {avg * 1000:.1f} ms | RTF≈{rtf:.3f}")
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--checkpoint", required=True, help="Fine-tuned .pt checkpoint")
+    p.add_argument("--device", default="cpu", choices=["cpu", "mps", "cuda"])
+    p.add_argument(
+        "--chunk-ms",
+        type=int,
+        default=DEFAULT_CHUNK_MS,
+        help="Mic block size / simulated chunk duration in ms (default 320).",
+    )
+    p.add_argument(
+        "--debug-wav",
+        type=str,
+        default=None,
+        help="Run deterministic debug: full vs cumulative chunk decode on this file.",
+    )
+    p.add_argument(
+        "--compare-offline-baseline",
+        action="store_true",
+        help="Also run pretrained v3_rnnt.transcribe (bidirectional, no checkpoint).",
+    )
+    p.add_argument(
+        "--max-buffer-seconds",
+        type=float,
+        default=None,
+        help="Trim cumulative buffer to this many seconds (resets decoder state).",
+    )
+    args = p.parse_args()
+
+    device = torch.device(args.device)
+    chunk_samples = int(SAMPLE_RATE * args.chunk_ms / 1000)
+
+    if args.debug_wav:
+        run_debug_wav(
+            args.checkpoint,
+            args.debug_wav,
+            device,
+            chunk_samples=chunk_samples,
+            compare_baseline=args.compare_offline_baseline,
+            max_buffer_seconds=args.max_buffer_seconds,
+        )
+        return
+
+    mic_loop(
+        args.checkpoint,
+        device,
+        chunk_samples=chunk_samples,
+        max_buffer_seconds=args.max_buffer_seconds,
+    )
 
 
 if __name__ == "__main__":

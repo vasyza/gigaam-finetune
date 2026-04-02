@@ -1,0 +1,31 @@
+# Audio files
+*.wav
+*.mp3
+*.mp4
+*.m4a
+*.flac
+*.ogg
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+*.egg-info/
+dist/
+build/
+
+# ML artifacts
+checkpoints/
+data/
+*.pt
+*.ckpt
+*.onnx
+*.onnx.data
+wandb/
+
+# OS / IDE
+.DS_Store
+.idea/
+.vscode/
+*.swp

@@ -17,52 +17,74 @@ import time
 import random
 from pathlib import Path
 
+import editdistance
 import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch.cuda.amp import autocast
 from torch.utils.data import Dataset, DataLoader
 import yaml
 import torchaudio
 import soundfile as sf
 
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(_REPO_ROOT))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from text_norm import GIGAAM_VOCAB, normalize_text
 
 # ============================================================================
 # Model Modifications: Bidirectional → Causal
 # ============================================================================
 
 def create_chunk_attention_mask(seq_len, chunk_size, left_context, device):
-    """Chunk-wise causal attention mask. True = blocked. Vectorized."""
-    positions = torch.arange(seq_len, device=device)
-    chunk_ids = positions // chunk_size
-    chunk_starts = chunk_ids * chunk_size
-    attend_starts = (chunk_starts - left_context).clamp(min=0)
-    attend_ends = ((chunk_ids + 1) * chunk_size).clamp(max=seq_len)
+    """
+    Chunk-wise causal attention mask.  True = position is BLOCKED (will be filled with -inf).
 
-    # (seq_len,) compared against (seq_len,) → (seq_len, seq_len)
-    cols = positions.unsqueeze(0).expand(seq_len, seq_len)
-    mask = (cols < attend_starts.unsqueeze(1)) | (cols >= attend_ends.unsqueeze(1))
+    For each query position q (row), key position k (col) is allowed when:
+        attend_start[q] <= k < attend_end[q]
+    where:
+        attend_start[q] = chunk_start[q] - left_context  (clamped to 0)
+        attend_end[q]   = chunk_end[q]                   (no future chunks)
+
+    Shape: (seq_len, seq_len)  — rows = queries, cols = keys.
+    """
+    positions = torch.arange(seq_len, device=device)
+    chunk_ids   = positions // chunk_size
+    chunk_starts = chunk_ids * chunk_size
+    attend_starts = (chunk_starts - left_context).clamp(min=0)   # (seq_len,)
+    attend_ends   = ((chunk_ids + 1) * chunk_size).clamp(max=seq_len)  # (seq_len,)
+
+    # rows = query (q), cols = key (k)
+    k = positions.unsqueeze(0)              # (1, seq_len)
+    q_start = attend_starts.unsqueeze(1)    # (seq_len, 1)
+    q_end   = attend_ends.unsqueeze(1)      # (seq_len, 1)
+
+    # blocked when k is outside [attend_start[q], attend_end[q])
+    mask = (k < q_start) | (k >= q_end)    # (seq_len, seq_len)
     return mask
 
 
 class CausalConformerConvolution(nn.Module):
-    """Drop-in replacement with causal depthwise conv + LayerNorm."""
+    """
+    Drop-in replacement: causal left-padding on depthwise conv.
+    Reuses all pre-trained weights, including the original BatchNorm1d.
+    BatchNorm is causal at inference (eval mode uses stored running stats).
+    During fine-tuning training mode it adapts running stats normally.
+    """
 
     def __init__(self, original_conv):
         super().__init__()
         self.pointwise_conv1 = original_conv.pointwise_conv1
         self.activation = original_conv.activation
         self.pointwise_conv2 = original_conv.pointwise_conv2
-
-        d_model = original_conv.pointwise_conv2.out_channels
-        self.norm = nn.LayerNorm(d_model)
+        # Keep pre-trained BatchNorm1d — do NOT replace with random LayerNorm
+        self.norm = original_conv.batch_norm
 
         self.kernel_size = original_conv.depthwise_conv.kernel_size[0]
         self.causal_padding = self.kernel_size - 1
 
-        # Recreate depthwise conv without built-in padding
+        # Recreate depthwise conv without built-in symmetric padding
         self.depthwise_conv = nn.Conv1d(
             in_channels=original_conv.depthwise_conv.in_channels,
             out_channels=original_conv.depthwise_conv.out_channels,
@@ -85,10 +107,10 @@ class CausalConformerConvolution(nn.Module):
         if pad_mask is not None:
             x = x.masked_fill(pad_mask.unsqueeze(1), 0.0)
 
-        # Causal left-padding
+        # Causal left-padding (no future context)
         x = F.pad(x, (self.causal_padding, 0))
         x = self.depthwise_conv(x)         # (B, D, T)
-        x = self.norm(x.transpose(1, 2)).transpose(1, 2)
+        x = self.norm(x)                   # BatchNorm1d expects (B, D, T) — no transpose
         x = self.activation(x)
         x = self.pointwise_conv2(x)
         return x.transpose(1, 2)           # (B, T, D)
@@ -117,11 +139,10 @@ def make_encoder_causal(model):
 
             module.forward = make_causal_forward(module, causal_pad, original_forward)
 
-    # Verify no BatchNorm remains
-    for name, mod in model.encoder.named_modules():
-        assert not isinstance(mod, nn.BatchNorm1d), f"BatchNorm1d found at {name}"
-
-    print(f"Made encoder causal: {replaced} conv layers replaced, subsampling patched")
+    # Note: StridingSubsampling uses Conv2d stacks (not nn.Conv1d); those layers are
+    # unchanged here and still use symmetric padding. Chunk attention + causal Conformer
+    # match the training recipe; subsampling receptive field is unchanged from pretrain.
+    print(f"Made encoder causal: {replaced} conv layers replaced (BatchNorm1d preserved), subsampling patched")
     return model
 
 
@@ -208,8 +229,7 @@ class ASRDataset(Dataset):
 
         self.speed_perturb = speed_perturb or [1.0]
 
-        # GigaAM vocab
-        self.vocab = list(" абвгдежзийклмнопрстуфхцчшщъыьэюя")
+        self.vocab = list(GIGAAM_VOCAB)
         self.char2idx = {c: i for i, c in enumerate(self.vocab)}
         self.blank_id = len(self.vocab)  # 33
 
@@ -221,7 +241,7 @@ class ASRDataset(Dataset):
         audio_path = entry["audio_filepath"]
         offset = entry.get("offset", 0)
         duration = entry["duration"]
-        text = entry["text"]
+        text = normalize_text(entry["text"])
 
         # Load audio
         try:
@@ -266,6 +286,60 @@ def collate_fn(batch):
     return audio_padded, audio_lens, token_padded, token_lens
 
 
+def tokens_to_str(token_ids: list[int], vocab: list[str]) -> str:
+    return "".join(vocab[i] for i in token_ids if 0 <= i < len(vocab))
+
+
+def greedy_rnnt_decode_frames(
+    head,
+    encoded_bdt: torch.Tensor,
+    enc_len: torch.Tensor,
+    device: torch.device,
+    blank_id: int,
+    max_symbols: int = 10,
+    dec_state=None,
+    last_label=None,
+):
+    """
+    Greedy RNNT aligned with ``gigaam.decoding.RNNTGreedyDecoding._greedy_decode``.
+    ``encoded_bdt`` is (1, D, T). State can be carried across segments (cumulative streaming).
+    """
+    x = encoded_bdt.transpose(1, 2)[0]
+    inseq = x.unsqueeze(1)
+    seqlen = int(enc_len.item())
+    hyp: list[int] = []
+    for t in range(seqlen):
+        f = inseq[t, :, :].unsqueeze(1)
+        not_blank = True
+        new_symbols = 0
+        while not_blank and new_symbols < max_symbols:
+            g, hidden = head.decoder.predict(last_label, dec_state, batch_size=1)
+            k = head.joint.joint(f, g)[0, 0, 0, :].argmax(0).item()
+            if k == blank_id:
+                not_blank = False
+            else:
+                hyp.append(k)
+                dec_state = hidden
+                last_label = torch.tensor(
+                    [[hyp[-1]]], device=device, dtype=torch.int32
+                )
+                new_symbols += 1
+    return hyp, dec_state, last_label
+
+
+def _cer(ref: str, hyp: str) -> float:
+    if not ref:
+        return 0.0 if not hyp else 1.0
+    return editdistance.eval(ref, hyp) / len(ref)
+
+
+def _wer(ref: str, hyp: str) -> float:
+    rw, hw = ref.split(), hyp.split()
+    if not rw:
+        return 0.0 if not hw else 1.0
+    return editdistance.eval(rw, hw) / len(rw)
+
+
 # ============================================================================
 # SpecAugment
 # ============================================================================
@@ -304,15 +378,36 @@ class SpecAugment(nn.Module):
 # Training Loop
 # ============================================================================
 
-def validate(model, val_loader, rnnt_loss_fn, chunk_size, left_context, device):
-    """Run validation and return average loss."""
+def validate(
+    model,
+    val_loader,
+    rnnt_loss_fn,
+    chunk_size,
+    left_context,
+    device,
+    vocab: list[str],
+    wer_max_batches: int = 0,
+):
+    """
+    Validation on the same path as training (streaming encoder + RNNT loss).
+    Optionally decodes with the reference greedy loop (WER/CER on a subset).
+    """
+    from gigaam.decoding import RNNTGreedyDecoding
+
     model.eval()
     total_loss = 0.0
     n_batches = 0
-    blank_id = 33
+    blank_id = len(vocab)
+
+    wer_sum = 0.0
+    cer_sum = 0.0
+    n_utts = 0
+    decoder_ref = RNNTGreedyDecoding(
+        vocabulary=vocab, max_symbols_per_step=10,
+    )
 
     with torch.no_grad():
-        for audio, audio_lens, targets, target_lens in val_loader:
+        for batch_idx, (audio, audio_lens, targets, target_lens) in enumerate(val_loader):
             audio = audio.to(device)
             audio_lens = audio_lens.to(device)
             targets = targets.to(device)
@@ -344,8 +439,23 @@ def validate(model, val_loader, rnnt_loss_fn, chunk_size, left_context, device):
             total_loss += loss.item()
             n_batches += 1
 
+            if wer_max_batches and batch_idx < wer_max_batches:
+                hyps = decoder_ref.decode(model.head, encoded, enc_lens)
+                for i in range(targets.size(0)):
+                    ref = tokens_to_str(
+                        targets[i, : target_lens[i]].cpu().tolist(), vocab,
+                    )
+                    hyp = hyps[i]
+                    wer_sum += _wer(ref, hyp)
+                    cer_sum += _cer(ref, hyp)
+                    n_utts += 1
+
     model.train()
-    return total_loss / max(n_batches, 1)
+    out = {"loss": total_loss / max(n_batches, 1)}
+    if n_utts:
+        out["wer"] = wer_sum / n_utts
+        out["cer"] = cer_sum / n_utts
+    return out
 
 
 def train(config_path, resume_path=None, weights_only=False):
@@ -452,6 +562,18 @@ def train(config_path, resume_path=None, weights_only=False):
 
     # Tracking best val loss for checkpoint selection
     val_losses = {}
+    wer_max_batches = int(cfg.get("evaluation", {}).get("wer_max_batches", 0))
+    best_wer = float("inf")
+
+    freeze_steps = int(cfg["training"].get("freeze_encoder_steps", 0))
+    if freeze_steps > 0 and start_step < freeze_steps:
+        for p in model.encoder.parameters():
+            p.requires_grad = False
+        print(
+            f"Encoder frozen until step {freeze_steps} "
+            f"(optimizer still receives all params; encoder grads zero)",
+            flush=True,
+        )
 
     # Training
     model.train()
@@ -488,6 +610,7 @@ def train(config_path, resume_path=None, weights_only=False):
             )
 
             encoded = encoded.float()
+            assert bool((enc_lens > 0).all()), "RNNT requires positive encoder lengths"
             blank_id = train_ds.blank_id
             bos = torch.full(
                 (targets.size(0), 1), blank_id,
@@ -526,6 +649,11 @@ def train(config_path, resume_path=None, weights_only=False):
                 optimizer.zero_grad()
                 step += 1
 
+                if freeze_steps and step == freeze_steps:
+                    for p in model.encoder.parameters():
+                        p.requires_grad = True
+                    print(f"Step {step}: encoder unfrozen", flush=True)
+
                 # Logging
                 if step % 100 == 0:
                     avg_loss = sum(losses[-100:]) / min(len(losses), 100)
@@ -545,12 +673,37 @@ def train(config_path, resume_path=None, weights_only=False):
                 if step % save_every == 0:
                     eval_every = cfg.get("evaluation", {}).get("eval_every", save_every)
                     if step % eval_every == 0:
-                        val_loss = validate(
-                            model, val_loader, rnnt_loss_fn,
-                            chunk_size, left_context, device,
+                        val_metrics = validate(
+                            model,
+                            val_loader,
+                            rnnt_loss_fn,
+                            chunk_size,
+                            left_context,
+                            device,
+                            train_ds.vocab,
+                            wer_max_batches=wer_max_batches,
                         )
-                        val_losses[step] = val_loss
-                        print(f"  Val loss: {val_loss:.4f}", flush=True)
+                        val_losses[step] = val_metrics["loss"]
+                        msg = f"  Val loss: {val_metrics['loss']:.4f}"
+                        if "wer" in val_metrics:
+                            msg += (
+                                f" | WER: {val_metrics['wer']:.4f} "
+                                f"| CER: {val_metrics['cer']:.4f}"
+                            )
+                            if val_metrics["wer"] < best_wer:
+                                best_wer = val_metrics["wer"]
+                                best_path = ckpt_dir / "best_wer.pt"
+                                torch.save(
+                                    {
+                                        "step": step,
+                                        "model_state_dict": model.state_dict(),
+                                        "val_metrics": val_metrics,
+                                        "config": cfg,
+                                    },
+                                    best_path,
+                                )
+                                print(f"  Saved best WER checkpoint: {best_path}", flush=True)
+                        print(msg, flush=True)
 
                     path = ckpt_dir / f"step_{step:06d}.pt"
                     torch.save({

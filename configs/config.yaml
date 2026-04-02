@@ -14,25 +14,28 @@ training:
   num_steps: 50000       # ~89 epochs for 125h data
   batch_size: 32         # per GPU
   grad_accum_steps: 8    # effective batch = 256
-  lr: 0.0001             # 1e-4 (per research recommendation)
+  lr: 0.00005            # lower LR often stabilizes causal fine-tuning (was 1e-4)
   weight_decay: 0.001
   warmup_pct: 0.05       # 2500 warmup steps
   grad_clip: 1.0
-  fastemit_lambda: 0.005
+  fastemit_lambda: 0.002 # slightly lower FastEmit can reduce over-eager emissions
   fp16: false
+  freeze_encoder_steps: 0  # set e.g. 2500 to train head/joint first
 
 data:
-  manifest_train: /workspace/data/train_manifest.jsonl
-  manifest_val: /workspace/data/val_manifest.jsonl
+  manifest_train: ./data/train_manifest.jsonl
+  manifest_val: ./data/val_manifest.jsonl
   min_duration: 0.5
   max_duration: 20.0
   speed_perturb: [0.9, 1.0, 1.1]
 
 checkpointing:
-  dir: /workspace/finetune/checkpoints
+  dir: ./checkpoints
   save_every: 2500
   avg_best_n: 5
 
 evaluation:
   eval_every: 2500
-  test_manifest: /workspace/data/val_manifest.jsonl
+  test_manifest: ./data/val_manifest.jsonl
+  # WER/CER on first N val batches (loss still uses full val). 0 = skip WER.
+  wer_max_batches: 20

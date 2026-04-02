@@ -14,22 +14,17 @@ Usage:
 import argparse
 import json
 import os
-import subprocess
+import sys
 from pathlib import Path
 
-# GigaAM's 34-char vocabulary
-GIGAAM_VOCAB = set(" абвгдежзийклмнопрстуфхцчшщъыьэюя")
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
 
+from text_norm import GIGAAM_VOCAB_SET, normalize_text
 
-def normalize_text(text: str) -> str:
-    """Normalize text to GigaAM's 34-char vocabulary."""
-    text = text.lower().strip()
-    text = text.replace("ё", "е").replace("-", " ")
-    # Remove punctuation, digits, latin chars
-    text = "".join(c for c in text if c in GIGAAM_VOCAB)
-    # Collapse multiple spaces
-    text = " ".join(text.split())
-    return text.strip()
+# Backwards compatibility for imports expecting a set
+GIGAAM_VOCAB = GIGAAM_VOCAB_SET
 
 
 def download_golos(data_dir="./data/golos"):
@@ -207,10 +202,19 @@ def merge_manifests(
     output_train="./data/train_manifest.jsonl",
     output_val="./data/val_manifest.jsonl",
     val_ratio=0.02,
+    output_streaming_val=None,
+    streaming_val_ratio=0.0,
+    streaming_val_seed=43,
 ):
-    """Merge all manifests into train/val splits."""
+    """Merge all manifests into train/val splits.
+
+    If ``streaming_val_ratio > 0`` and ``output_streaming_val`` is set, a fixed
+    deterministic subset is carved out *before* train/val split. Use this split
+    only for streaming/cumulative inference metrics (same normalization as train).
+    """
     import random
-    random.seed(42)
+
+    rng = random.Random(42)
 
     all_entries = []
 
@@ -232,7 +236,23 @@ def merge_manifests(
         all_entries.extend(entries)
         print(f"  {path}: {len(entries)} entries (weight={weight})")
 
-    random.shuffle(all_entries)
+    streaming_holdout = []
+    if streaming_val_ratio > 0 and output_streaming_val:
+        rng_sv = random.Random(streaming_val_seed)
+        n_sv = int(len(all_entries) * streaming_val_ratio)
+        idx = list(range(len(all_entries)))
+        rng_sv.shuffle(idx)
+        hold_idx = set(idx[:n_sv])
+        streaming_holdout = [all_entries[i] for i in sorted(hold_idx)]
+        all_entries = [e for i, e in enumerate(all_entries) if i not in hold_idx]
+        with open(output_streaming_val, "w", encoding="utf-8") as f:
+            for e in streaming_holdout:
+                f.write(json.dumps(e, ensure_ascii=False) + "\n")
+        print(
+            f"  Streaming-val holdout: {len(streaming_holdout)} → {output_streaming_val}"
+        )
+
+    rng.shuffle(all_entries)
 
     val_size = int(len(all_entries) * val_ratio)
     val = all_entries[:val_size]
@@ -260,6 +280,18 @@ def main():
     parser.add_argument("--prepare-commonvoice", action="store_true")
     parser.add_argument("--prepare-interviews", type=str, help="Path to interviews dir")
     parser.add_argument("--merge", action="store_true")
+    parser.add_argument(
+        "--streaming-val-ratio",
+        type=float,
+        default=0.0,
+        help="If >0 with --merge, write this fraction to --output-streaming-val before train/val split.",
+    )
+    parser.add_argument(
+        "--output-streaming-val",
+        type=str,
+        default="./data/streaming_val_manifest.jsonl",
+        help="Manifest for streaming-only evaluation (same text norm as train).",
+    )
     args = parser.parse_args()
 
     if args.download_golos:
@@ -273,7 +305,12 @@ def main():
     if args.prepare_interviews:
         prepare_interviews(args.prepare_interviews)
     if args.merge:
-        merge_manifests()
+        merge_manifests(
+            output_streaming_val=args.output_streaming_val
+            if args.streaming_val_ratio > 0
+            else None,
+            streaming_val_ratio=args.streaming_val_ratio,
+        )
 
     if not any(vars(args).values()):
         parser.print_help()
